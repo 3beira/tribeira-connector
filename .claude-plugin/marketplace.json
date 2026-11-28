@@ -1,0 +1,12 @@
+{
+  "name": "tribeira",
+  "owner": {
+    "name": "Tribeira"
+  },
+  "plugins": [
+    {
+      "name": "tribeira",
+      "source": "./"
+    }
+  ]
+}

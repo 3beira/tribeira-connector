@@ -1,0 +1,8 @@
+{
+  "name": "tribeira",
+  "version": "0.1.0",
+  "description": "Report a Claude Code session's state to the butler, never its prompt.",
+  "author": {
+    "name": "Tribeira"
+  }
+}
