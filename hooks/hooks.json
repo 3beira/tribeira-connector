@@ -6,7 +6,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -18,7 +21,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -30,7 +36,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -42,7 +51,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -54,7 +66,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -66,7 +81,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -78,7 +96,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -90,7 +111,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -102,7 +126,10 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
             "async": true
           }
         ]
@@ -114,7 +141,55 @@
           {
             "type": "command",
             "command": "python3",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py", "hook"]
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ]
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
+            "async": true
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
+            "async": true
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/tribeira_connector.py",
+              "hook"
+            ],
+            "async": true
           }
         ]
       }

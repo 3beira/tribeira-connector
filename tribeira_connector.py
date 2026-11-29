@@ -1,10 +1,12 @@
-"""Turn one Claude Code hook event into the four-field state report the butler reads.
+"""Turn one Claude Code hook event into a fixed word for the butler.
 
-The hook's input holds the prompt, the tool's arguments and results, the working
+The hook's input holds the prompt, a tool's arguments and results, the working
 directory and the transcript path: none of it may leave the machine. This script
-keeps only a salted, truncated hash of the session id and maps the event and the
-tool name to words from fixed tables. Standard library only: it runs on a
-customer's system Python, with nothing installed.
+keeps only a salted, truncated hash of the session id, one word from a fixed
+table, and on a tool's end its duration and whether it passed. A commit or a
+pull request is recognised from the command on this machine, and the command
+itself is never copied. Standard library only: it runs on a customer's system
+Python, with nothing installed.
 
 The same script pairs the machine with the customer's account. `pair` starts a
 device sign-in, shows the short code the owner approves on the Account screen,
@@ -13,9 +15,12 @@ then keeps the machine token in connector.json, which no command prints.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -26,7 +31,9 @@ from pathlib import Path
 from typing import Any
 
 # The hook events that say something about the session. Any other event is
-# silence, not a report.
+# silence, not a report. Claude Code documents these names (hooks reference);
+# PermissionDenied is not one, so a denial is inferred from the PermissionRequest
+# and the tool's failure instead.
 HOOK_EVENTS: tuple[str, ...] = (
     "SessionStart",
     "UserPromptSubmit",
@@ -38,45 +45,44 @@ HOOK_EVENTS: tuple[str, ...] = (
     "Stop",
     "StopFailure",
     "SessionEnd",
+    "PreCompact",
+    "SubagentStart",
+    "SubagentStop",
 )
 
-_TOOL_EVENTS = frozenset({"PreToolUse", "PostToolUse", "PostToolUseFailure"})
 _NOTIFICATIONS = {
     "permission_prompt": "waiting_for_owner",
     "elicitation_dialog": "waiting_for_owner",
     "elicitation_url_dialog": "waiting_for_owner",
     "idle_prompt": "idle",
 }
-# The seven names whose work kind is known, plus the tools that are reported
-# as themselves without a kind.
-_TOOL_KINDS = {
-    "Read": "read",
-    "Glob": "search",
-    "Grep": "search",
-    "WebSearch": "search",
-    "Edit": "edit",
-    "Write": "edit",
-    "Bash": "test",
-}
-_NAMED_TOOLS = frozenset(_TOOL_KINDS) | {"WebFetch", "PowerShell", "Agent", "Workflow"}
+# A word that must not wait for the batch window: the owner is asked, a plan is
+# shown, or the session is done.
+_FLUSH_WORDS = frozenset({"waiting_for_owner", "plan_posted", "idle", "session_ended"})
+# Seconds a report may wait in the queue before the next hook sends it.
+BATCH_SECONDS = 3.0
+# The most a report's ago_ms may say, so the server's bound holds.
+MAX_AGO_MS = 10_000
+# The server accepts at most this many reports in one POST.
+MAX_BATCH = 50
 
 
-def _event(payload: dict[str, Any]) -> str | None:
-    """The state word for a hook event, or None when the event says nothing."""
+def _word(payload: dict[str, Any]) -> str | None:
+    """The fixed word for a hook event, or None when the event says nothing."""
     name = payload.get("hook_event_name")
     if name == "SessionStart":
         return "session_started"
     if name == "UserPromptSubmit":
-        return "working"
+        return "prompt_sent"
     if name == "PreToolUse":
         tool = payload.get("tool_name")
         if tool == "AskUserQuestion":
             return "waiting_for_owner"
         if tool == "ExitPlanMode":
             return "plan_posted"
-        return "working"
+        return "tool_started"
     if name in ("PostToolUse", "PostToolUseFailure"):
-        return "working"
+        return "tool_done"
     if name == "PermissionRequest":
         return "waiting_for_owner"
     if name == "Notification":
@@ -86,21 +92,62 @@ def _event(payload: dict[str, Any]) -> str | None:
         return "idle"
     if name == "SessionEnd":
         return "session_ended"
+    if name == "PreCompact":
+        return "compacted"
+    if name == "SubagentStart":
+        return "subagent_started"
+    if name == "SubagentStop":
+        return "subagent_finished"
     return None
 
 
-def _tool_report(payload: dict[str, Any], report: dict[str, Any]) -> None:
-    """Add kind and tool to a working report made from a tool event."""
+def _passed(payload: dict[str, Any]) -> bool:
+    """Whether a tool event passed: a failure hook or a non-zero exit code fails.
+
+    Nothing else of the response is read or copied.
+    """
+    if payload.get("hook_event_name") == "PostToolUseFailure":
+        return False
+    response = payload.get("tool_response")
+    if isinstance(response, dict):
+        for key in ("exitCode", "exit_code"):
+            code = response.get(key)
+            if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                return False
+    return True
+
+
+def _command(payload: dict[str, Any]) -> str:
+    """The shell command of a Bash tool event, read here and never copied."""
+    if payload.get("tool_name") != "Bash":
+        return ""
+    arguments = payload.get("tool_input")
+    if not isinstance(arguments, dict):
+        return ""
+    command = arguments.get("command")
+    return command if isinstance(command, str) else ""
+
+
+_COMMIT = re.compile(r"\bgit\b[^\n;&|]*\bcommit\b")
+_PR = re.compile(r"\b(?:gh\s+pr\s+create|glab\s+mr\s+create)\b")
+
+
+def _made(command: str) -> str | None:
+    """commit_made or pr_opened for a successful command, matched on this machine."""
+    if _COMMIT.search(command):
+        return "commit_made"
+    if _PR.search(command):
+        return "pr_opened"
+    return None
+
+
+def _tool_key(payload: dict[str, Any]) -> str:
+    """The key that pairs a tool's end with its start: its own id, else its name."""
+    tool_id = payload.get("tool_use_id")
+    if isinstance(tool_id, str):
+        return tool_id
     name = payload.get("tool_name")
-    kind = _TOOL_KINDS.get(name) if isinstance(name, str) else None
-    if kind is not None:
-        report["kind"] = kind
-    if isinstance(name, str) and name in _NAMED_TOOLS:
-        report["tool"] = name
-    elif isinstance(name, str) and name.startswith("mcp__"):
-        report["tool"] = "mcp"
-    else:
-        report["tool"] = "other"
+    return name if isinstance(name, str) else ""
 
 
 def session_hash(session_id: str, salt: str) -> str:
@@ -109,28 +156,39 @@ def session_hash(session_id: str, salt: str) -> str:
     return digest[:32]
 
 
-def from_hook(payload: Any, salt: str) -> dict[str, Any] | None:
+def from_hook(payload: Any, salt: str, now: float | None = None,
+              starts: dict[str, Any] | None = None,
+              streak: int | None = None) -> dict[str, Any] | None:
     """The report for one hook payload, or None when it reports nothing.
 
-    session is None when the payload carries no string session id; a payload
-    that is no object at all answers None. No other value from the payload is
-    copied: the event, kind and tool are chosen from the tables above.
+    No value from the prompt, paths, command or response is copied: only the
+    fixed word, the session's salted hash and the fields the word carries.
     """
     if not isinstance(payload, dict):
         return None
-    event = _event(payload)
+    event = _word(payload)
     if event is None:
         return None
     session_id = payload.get("session_id")
     session = session_hash(session_id, salt) if isinstance(session_id, str) else None
-    report: dict[str, Any] = {"session": session, "event": event}
-    if event == "working" and payload.get("hook_event_name") in _TOOL_EVENTS:
-        _tool_report(payload, report)
+    report: dict[str, Any] = {"session": session, "event": event, "ago_ms": 0}
+    if payload.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure"):
+        passed = _passed(payload)
+        made = _made(_command(payload)) if passed else None
+        if made is not None:
+            report["event"] = made
+            return report
+        start = (starts or {}).get(_tool_key(payload))
+        seconds = 0
+        if isinstance(start, (int, float)) and now is not None:
+            seconds = int(min(86_400, max(0, round(now - start))))
+        report["seconds"] = seconds
+        report["passed"] = passed
+        if not passed:
+            report["streak"] = (streak or 0) + 1
     return report
 
 
-# The connector's own exit codes: nothing to do, a refusal or a wait that ran
-# out, and this machine not paired.
 DONE = 0
 REFUSED = 1
 NOT_PAIRED = 2
@@ -138,9 +196,7 @@ NOT_PAIRED = 2
 TIMEOUT = 3.0
 # SessionEnd hooks get 1.5 seconds from Claude Code, so this one may not wait.
 END_TIMEOUT = 1.0
-# A working report that says the same thing is repeated at most this often.
-REPEAT_SECONDS = 30.0
-# A session's last report matters for a day; older entries leave state.json.
+# A session's last word and counters matter for a day; older entries leave state.json.
 KEEP_SECONDS = 24 * 60 * 60.0
 POLL = 3.0
 DEFAULT_WAIT = 300.0
@@ -157,13 +213,25 @@ def config_path() -> Path:
     return config_dir() / "connector.json"
 
 
+# The image's machine-wide config, written by the guest setup at boot. A
+# customer's own machine has no such file and pairs into their home instead.
+SYSTEM_CONFIG = Path("/etc/tribeira/connector.json")
+
+
 def load() -> dict[str, Any] | None:
-    """The saved config, or None when there is none or it cannot be read."""
-    try:
-        value = json.loads(config_path().read_text())
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
+    """The saved config, or None when there is none or it cannot be read.
+
+    A paired customer machine uses its own config; in a VM the connector runs
+    as agent and reads the machine-wide file the guest wrote.
+    """
+    for path in (config_path(), SYSTEM_CONFIG):
+        try:
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -197,23 +265,58 @@ def state_path() -> Path:
     return config_dir() / "state.json"
 
 
+@contextlib.contextmanager
+def _state_lock():
+    """One hook at a time reads, appends to and rewrites the queue.
+
+    Two hooks starting together would otherwise both read the same queue and
+    one would erase the other's report when it saved.
+    """
+    folder = config_dir()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = os.open(folder / "state.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        os.close(handle)
+
+
 def load_state() -> dict[str, Any]:
-    """The last report per session, or {} when there is none or it is unreadable."""
+    """The queue, session words and tool starts, or an empty state."""
     try:
         value = json.loads(state_path().read_text())
     except (OSError, ValueError):
         return {}
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        return {}
+    if "sessions" in value or "queue" in value:
+        return value
+    # A state file written before batching held only the last word per session.
+    return {"sessions": value}
 
 
-def save_state(values: dict[str, Any], now: float) -> None:
-    """Write the per-session last reports, dropping entries older than a day."""
-    kept = {
-        key: item for key, item in values.items()
+def _prune(values: dict[str, Any], now: float) -> None:
+    """Drop session records older than a day and repair a partial state."""
+    sessions = values.get("sessions")
+    values["sessions"] = {
+        key: item for key, item in (sessions if isinstance(sessions, dict) else {}).items()
         if isinstance(item, dict) and isinstance(item.get("time"), (int, float))
         and now - item["time"] <= KEEP_SECONDS
     }
-    _write_json(state_path(), kept)
+    for key in ("queue",):
+        if not isinstance(values.get(key), list):
+            values[key] = []
+    for key in ("starts",):
+        if not isinstance(values.get(key), dict):
+            values[key] = {}
+
+
+def save_state(values: dict[str, Any], now: float) -> None:
+    """Write the state, dropping session records older than a day."""
+    _prune(values, now)
+    _write_json(state_path(), values)
 
 
 def send(method: str, path: str, body: dict[str, Any] | None,
@@ -251,7 +354,7 @@ def send(method: str, path: str, body: dict[str, Any] | None,
 
 
 def _send_state(config: dict[str, Any], body: dict[str, Any], timeout: float) -> int:
-    """Send one state report, and unpair on a 401 so later hooks stay silent."""
+    """Send one batch of reports, and unpair on a 401 so later hooks stay silent."""
     status, _answer = send(
         "POST", "/api/local/states", body, config.get("token"), timeout=timeout)
     if status == 401:
@@ -262,32 +365,50 @@ def _send_state(config: dict[str, Any], body: dict[str, Any], timeout: float) ->
     return status
 
 
-def _due(values: dict[str, Any], report: dict[str, Any], now: float) -> bool:
-    """Whether this report is a change, or a working repeat is due.
+def _flush_queue(config: dict[str, Any], values: dict[str, Any], now: float) -> None:
+    """Send queued reports in batches of at most fifty, keeping any unsent."""
+    while values["queue"]:
+        batch = values["queue"][:MAX_BATCH]
+        for one in batch:
+            moment = one.pop("moment", None)
+            one.pop("time", None)
+            ago = 0 if not isinstance(moment, (int, float)) else round((now - moment) * 1000)
+            one["ago_ms"] = int(min(MAX_AGO_MS, max(0, ago)))
+        timeout = END_TIMEOUT if any(one["event"] == "session_ended" for one in batch) else TIMEOUT
+        if _send_state(config, {"reports": batch}, timeout) != 200:
+            return
+        values["queue"] = values["queue"][len(batch):]
+        values["last_send"] = now
 
-    Only a working report is throttled: an idle or waiting report is a real
-    change even when it repeats the last word. The stored time is the last one
-    actually sent, so a suppressed repeat never postpones the next send.
-    """
-    if report.get("event") != "working":
-        return True
-    entry = values.get(report["session"])
-    if not isinstance(entry, dict) or entry.get("event") != "working":
-        return True
-    if entry.get("kind") != report.get("kind"):
-        return True
-    last = entry.get("time")
-    if not isinstance(last, (int, float)):
-        return True
-    return now - last >= REPEAT_SECONDS
+
+def _counter(entry: dict[str, Any], report: dict[str, Any]) -> None:
+    """Add one report to its session's last word, time and plausibility counters."""
+    entry["reports"] = int(entry.get("reports", 0)) + 1
+    entry["last_event"] = report["event"]
+    entry["time"] = report.get("time", entry.get("time", 0.0))
+    if report["event"] != "tool_done":
+        if any(key in report for key in ("seconds", "passed", "streak")):
+            entry["plausibility_flags"] = int(entry.get("plausibility_flags", 0)) + 1
+        return
+    if report.get("passed") is False:
+        entry["failed_tools"] = int(entry.get("failed_tools", 0)) + 1
+        streak = int(report.get("streak", 0))
+        entry["streak"] = max(int(entry.get("streak", 0)), streak)
+        if streak <= 0:
+            entry["plausibility_flags"] = int(entry.get("plausibility_flags", 0)) + 1
+    else:
+        entry["streak"] = 0
+        if "seconds" not in report or report.get("streak"):
+            entry["plausibility_flags"] = int(entry.get("plausibility_flags", 0)) + 1
 
 
 def hook(payload: Any, now: float) -> None:
-    """Send the state for one hook payload; a hook must never disturb a session.
+    """Queue the state for one hook payload and send it when the batch is due.
 
     Nothing is sent when the machine is unpaired or paused, the payload cannot
-    be read, or the event maps to nothing. A report equal to the last one for
-    its session is held back for REPEAT_SECONDS; a change goes at once.
+    be read, or the event maps to nothing. A failure here must leave no trace:
+    Claude Code reads a hook's output into the session, so a lost report is
+    better than a broken session.
     """
     try:
         config = load()
@@ -297,52 +418,84 @@ def hook(payload: Any, now: float) -> None:
         salt = config.get("salt")
         if not isinstance(token, str) or not isinstance(salt, str):
             return
-        report = from_hook(payload, salt)
-        if report is None or not isinstance(report.get("session"), str):
-            return
-        values = load_state()
-        if not _due(values, report, now):
-            return
-        timeout = END_TIMEOUT if report["event"] == "session_ended" else TIMEOUT
-        if _send_state(config, report, timeout) == 200:
-            values[report["session"]] = {
-                "event": report["event"], "kind": report.get("kind"), "time": now}
+        with _state_lock():
+            values = load_state()
+            _prune(values, now)
+            starts = values["starts"]
+            session_id = payload.get("session_id") if isinstance(payload, dict) else None
+            if not isinstance(session_id, str):
+                return
+            session = session_hash(session_id, salt)
+            entry = values["sessions"].get(session)
+            if not isinstance(entry, dict):
+                entry = {}
+            old_streak = int(entry.get("streak", 0))
+            report = from_hook(payload, salt, now, starts, old_streak)
+            if report is None:
+                return
+            name = payload.get("hook_event_name")
+            tool = payload.get("tool_name")
+            pending = values.get("permission")
+            if name == "PermissionRequest":
+                values["permission"] = {"tool": tool, "time": now}
+            elif isinstance(pending, dict) and pending.get("tool") == tool:
+                if report["event"] == "tool_started":
+                    # The tool a PermissionRequest asked about then ran.
+                    report["event"] = "allowed"
+                    starts[_tool_key(payload)] = now
+                    values.pop("permission", None)
+                elif (report["event"] == "tool_done" and report.get("passed") is False
+                      and _tool_key(payload) not in starts):
+                    # It failed before running: the owner denied it.
+                    report = {"session": session, "event": "denied", "ago_ms": 0}
+                    values.pop("permission", None)
+            if name == "PreToolUse" and report["event"] == "tool_started":
+                starts[_tool_key(payload)] = now
+            elif name in ("PostToolUse", "PostToolUseFailure"):
+                starts.pop(_tool_key(payload), None)
+            # Send what has waited its window before adding this moment, so the
+            # batch that goes is exactly what had queued, not this hook too.
+            last = values.get("last_send")
+            if isinstance(last, (int, float)) and now - last >= BATCH_SECONDS and values["queue"]:
+                _flush_queue(config, values, now)
+            elif not isinstance(last, (int, float)):
+                values["last_send"] = now
+            report["moment"] = now
+            report["time"] = now
+            values["queue"].append(report)
+            entry = dict(entry)
+            _counter(entry, report)
+            values["sessions"][session] = entry
+            if report["event"] in _FLUSH_WORDS:
+                _flush_queue(config, values, now)
             save_state(values, now)
     except Exception:
-        # Claude Code reads a hook's output into the session, so a failure here
-        # must leave no trace: a lost report is better than a broken session.
         pass
 
 
-def _report_args(argv: list[str]) -> tuple[str, str, str | None, str | None] | None:
-    """The --session, --event, --kind and --tool of a report, or None if malformed."""
+def _report_args(argv: list[str]) -> tuple[str, str] | None:
+    """The --session and --event of a report, or None if malformed."""
     session: str | None = None
     event: str | None = None
-    kind: str | None = None
-    tool: str | None = None
     index = 0
     while index < len(argv):
         flag = argv[index]
-        if flag not in ("--session", "--event", "--kind", "--tool") or index + 1 >= len(argv):
+        if flag not in ("--session", "--event") or index + 1 >= len(argv):
             print(f"Unknown option: {flag}")
             return None
         value = argv[index + 1]
         index += 2
         if flag == "--session":
             session = value
-        elif flag == "--event":
-            event = value
-        elif flag == "--kind":
-            kind = value
         else:
-            tool = value
+            event = value
     if session is None or event is None:
         print("report needs --session and --event.")
         return None
-    return session, event, kind, tool
+    return session, event
 
 
-def report(session: str, event: str, kind: str | None, tool: str | None) -> int:
+def report(session: str, event: str) -> int:
     """Send one state report from explicit arguments, for another tool's hook."""
     config = load()
     if config is None or config.get("paused") is True:
@@ -351,14 +504,11 @@ def report(session: str, event: str, kind: str | None, tool: str | None) -> int:
     salt = config.get("salt")
     if not isinstance(token, str) or not isinstance(salt, str):
         return NOT_PAIRED
-    body: dict[str, Any] = {"session": session_hash(session, salt), "event": event}
-    if kind is not None:
-        body["kind"] = kind
-    if tool is not None:
-        body["tool"] = tool
+    body: dict[str, Any] = {
+        "session": session_hash(session, salt), "event": event, "ago_ms": 0}
     timeout = END_TIMEOUT if event == "session_ended" else TIMEOUT
     try:
-        return DONE if _send_state(config, body, timeout) == 200 else REFUSED
+        return DONE if _send_state(config, {"reports": [body]}, timeout) == 200 else REFUSED
     except Exception:
         return REFUSED
 
@@ -533,7 +683,7 @@ def main(argv: list[str], *, sleep: Any = time.sleep, clock: Any = time.monotoni
                 salt = config["salt"]
             answer = from_hook(payload, salt)
             if answer is not None:
-                print(json.dumps(answer))
+                print(json.dumps({"reports": [answer]}))
         else:
             hook(payload, wall())
         return DONE

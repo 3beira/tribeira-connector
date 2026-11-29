@@ -1,7 +1,7 @@
 {
   "name": "tribeira",
-  "version": "0.1.0",
-  "description": "Report a Claude Code session's state to the butler, never its prompt.",
+  "version": "0.2.0",
+  "description": "Report a Claude Code session's moments as fixed words, never its prompt, a tool name or a kind.",
   "author": {
     "name": "Tribeira"
   }

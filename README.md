@@ -9,44 +9,57 @@ The plugin holds three skills — `pair`, `status` and `pause` — so you can do
 of this from inside Claude Code, and one script, `tribeira_connector.py`, which
 the plugin's hooks run on every session event.
 
-## The four fields sent
+## The fields sent
+
+Every report is a `POST /api/local/states` whose JSON body carries one word for
+a moment in the session:
 
 | field | meaning |
 |---|---|
 | `session` | the first 32 hex characters of a salted SHA-256 of the session id |
-| `event` | a fixed word such as `working`, `idle` or `session_ended` |
-| `kind` | on a working tool report: `read`, `search`, `edit` or `test` |
-| `tool` | on a working tool report: a fixed tool name, `mcp` or `other` |
+| `event` | one fixed word from the table below |
+| `ago_ms` | how long the moment waited to be sent, 0 to 10000 |
+| `seconds` | on `tool_done`: seconds since its own start, timed on this machine |
+| `passed` | on `tool_done`: false after a failure or a non-zero exit code |
+| `streak` | on a failed `tool_done`: failed tools in a row, 1 to 1000 |
+
+The events are `session_started`, `prompt_sent`, `tool_started`, `tool_done`,
+`commit_made`, `pr_opened`, `subagent_started`, `subagent_finished`, `compacted`,
+`allowed`, `denied`, `waiting_for_owner`, `plan_posted`, `idle` and
+`session_ended`. A commit or a pull request is recognised from the command on this
+machine; the command itself is never copied. An allowed or denied word follows a
+permission request and says whether its tool then ran.
 
 ## What never leaves the machine
 
-Prompts, code, paths, repository names, tool inputs and tool outputs never leave
-the machine. The hook's `prompt`, `cwd`, `transcript_path`, `tool_input`,
-`tool_response`, `last_assistant_message`, `background_tasks`, `message` and
-`error` are read only to be discarded; only the fixed words above are sent.
+Prompts, code, paths, repository names, commands, tool inputs and tool outputs
+never leave the machine. The hook's `prompt`, `cwd`, `transcript_path`,
+`tool_input`, `tool_response`, `last_assistant_message`, `background_tasks`,
+`message` and `error` are read only to be discarded; only the fields above are
+sent. A report never names a tool or a kind of work.
 
 The machine token written by `pair` stays in `connector.json` on this machine.
 No command prints it, and no skill asks for it.
 
 ## How often a report is sent
 
-The hook sends one report per event: `SessionStart`, `UserPromptSubmit`, a tool
-use, `PermissionRequest`, `Notification`, `Stop` or `SessionEnd`. A working
-report equal to the last one for that session is sent again only after
-30 seconds; a different event or kind is sent at once. The last report per session
-is kept in `state.json` beside `connector.json` (last event, kind and time);
-entries older than a day are dropped, and the file is written under a temporary
-name and renamed.
+A hook queues its report in `state.json` beside `connector.json`, and the queue
+goes in one request once 3 seconds have passed since the last send. `waiting_for_owner`,
+`plan_posted`, `idle` and `session_ended` flush the queue at once, and a request
+carries at most 50 reports. A session's last word, its counters and its tools'
+start times are kept there; entries older than a day are dropped, and the file is
+written under a temporary name and renamed while a lock keeps two hooks apart.
 
 A request waits 3 seconds, or 1 second for `session_ended` because Claude Code
 gives SessionEnd hooks 1.5 seconds. A 401 means the machine was revoked: the
-token is dropped, so later hooks send nothing. A 429 or any other failure is
-dropped silently.
+token is dropped, so later hooks send nothing. A 429 or any other failure leaves
+the queue to be sent by the next hook.
 
 ## Check what would be sent
 
 Before pairing, see exactly what a hook would report. `--dry-run` reads one hook
-object from standard input and prints the report; nothing is sent:
+object from standard input and prints the batch body with every field; nothing is
+sent:
 
 ```bash
 echo '{"hook_event_name": "PreToolUse", "tool_name": "Read", "session_id": "abc"}' \
@@ -60,22 +73,30 @@ silent.
 
 ## Try it from Claude Code
 
-Install it permanently from this repository's plugin marketplace, inside Claude Code:
-
-```
-/plugin marketplace add imtheunix/tribeira-connector
-/plugin install tribeira@tribeira
-```
-
-Or load it for one session from a clone of this repository:
+From a clone of this repository, load the plugin for one session:
 
 ```bash
 claude --plugin-dir .
 ```
 
 Then ask Claude to pair this machine, show its status, or pause it; it runs the
-plugin's skill and shows you the command's output. You need Python 3 (any system
-Python; nothing else is installed).
+plugin's skill and shows you the command's output.
+
+## Install it once on your own machine
+
+From Claude Code, add this repository's marketplace and install the plugin once
+(you need Python 3, any system Python; nothing else is installed):
+
+```text
+/plugin marketplace add imtheunix/tribeira-connector
+/plugin install tribeira@tribeira
+```
+
+To remove it, use `/plugin uninstall tribeira` and then forget the pairing if
+you want that gone too (see below).
+
+Adapters for other agent tools (Cursor, OpenCode, Codex CLI) are coming. Each
+will be run by that tool's own hooks and call `report` with the same fixed words.
 
 ## Pair a machine
 
@@ -100,7 +121,7 @@ sent.
 |---|---|
 | `pair --server URL [--label NAME] [--wait SECONDS]` | start the sign-in, show the code, save the token once approved |
 | `hook [--dry-run]` | report one Claude Code hook event; `--dry-run` prints it instead |
-| `report --session ID --event EVENT [--kind KIND] [--tool TOOL]` | send one state report for another tool's hook |
+| `report --session ID --event EVENT` | send one state report for another tool's hook |
 | `status` | print the server, whether this machine is paired (from `/api/local/me`) and whether it is paused |
 | `pause` | stop reporting while paused |
 | `resume` | report again |
@@ -124,12 +145,13 @@ folder you passed to `--plugin-dir`). Then run `forget` first if you want the
 pairing gone, and delete `~/.config/tribeira` (or `$TRIBEIRA_HOME`) to remove
 `state.json` as well.
 
-## What the states are used for
+## What the words are used for
 
-They tell Tribeira what your agents are doing: working, waiting for you, idle or
-ended. Tribeira's world shows that, and its hunting game sends one of your
-characters out while an agent is working. Nothing more than the four fields above
-is ever needed for that.
+They tell Tribeira what your agents are doing, and the world draws it: which of
+your sessions appear as characters, and how those characters move and fight
+(a quick tool is a skill, a long one a channelled attack). What a character
+earns is set by the game's own rules (its stamina and its hunting ground), never
+by how many tools an agent runs.
 
 ## How heavy it is
 
@@ -137,6 +159,7 @@ Each hook runs this one script and exits; Claude Code does not wait for it (the
 hooks are `async`). Measured on a server: about **0.1 s of CPU** and **21 MB of
 memory** for each run, for that moment only. A busy session that uses about 300
 tools an hour runs it about 600 times: roughly a minute of CPU an hour, under 2%
-of one core. A working report repeats at most once every 30 seconds, so the
-network use is a few hundred requests of under a kilobyte an hour. It uses no
-model tokens: the hook never talks to the model.
+of one core. Reports are queued and sent together at most once every 3 seconds
+(sooner when the owner is asked or the session goes idle or ends), so a busy
+session makes at most about 1,200 small requests an hour, usually far fewer. It
+uses no model tokens: the hook never talks to the model.
