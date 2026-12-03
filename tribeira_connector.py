@@ -2,11 +2,11 @@
 
 The hook's input holds the prompt, a tool's arguments and results, the working
 directory and the transcript path: none of it may leave the machine. This script
-keeps only a salted, truncated hash of the session id, one word from a fixed
-table, and on a tool's end its duration and whether it passed. A commit or a
-pull request is recognised from the command on this machine, and the command
-itself is never copied. Standard library only: it runs on a customer's system
-Python, with nothing installed.
+keeps only a salted SHA-384 hash of the session id, cut to 128 bits, one word
+from a fixed table, and on a tool's end its duration and whether it passed. A
+commit or a pull request is recognised from the command on this machine, and
+the command itself is never copied. Standard library only: it runs on a
+customer's system Python, with nothing installed.
 
 The same script pairs the machine with the customer's account. `pair` starts a
 device sign-in, shows the short code the owner approves on the Account screen,
@@ -150,10 +150,14 @@ def _tool_key(payload: dict[str, Any]) -> str:
     return name if isinstance(name, str) else ""
 
 
+# A SHA-384 digest is 96 hex characters; keeping 32 leaves 128 bits for the id.
+SESSION_HASH_HEX = 32
+
+
 def session_hash(session_id: str, salt: str) -> str:
-    """The first 32 hex characters of a salted SHA-256 of a session id."""
-    digest = hashlib.sha256((salt + session_id).encode()).hexdigest()
-    return digest[:32]
+    """The first 32 hex characters of a salted SHA-384 of a session id: 128 bits."""
+    digest = hashlib.sha384((salt + session_id).encode()).hexdigest()
+    return digest[:SESSION_HASH_HEX]
 
 
 def from_hook(payload: Any, salt: str, now: float | None = None,
@@ -469,7 +473,7 @@ def hook(payload: Any, now: float) -> None:
             if report["event"] in _FLUSH_WORDS:
                 _flush_queue(config, values, now)
             save_state(values, now)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - a hook must never fail the session
         pass
 
 
@@ -509,7 +513,7 @@ def report(session: str, event: str) -> int:
     timeout = END_TIMEOUT if event == "session_ended" else TIMEOUT
     try:
         return DONE if _send_state(config, {"reports": [body]}, timeout) == 200 else REFUSED
-    except Exception:
+    except Exception:  # noqa: BLE001 - an unreachable server is REFUSED
         return REFUSED
 
 
@@ -517,7 +521,7 @@ def _read_payload() -> Any:
     """The hook object on standard input, or None when it cannot be read."""
     try:
         return json.loads(sys.stdin.read())
-    except Exception:
+    except Exception:  # noqa: BLE001 - malformed input is no payload
         return None
 
 

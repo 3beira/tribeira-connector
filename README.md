@@ -16,7 +16,7 @@ a moment in the session:
 
 | field | meaning |
 |---|---|
-| `session` | the first 32 hex characters of a salted SHA-256 of the session id |
+| `session` | the first 32 hex characters of a salted SHA-384 of the session id, 128 bits kept |
 | `event` | one fixed word from the table below |
 | `ago_ms` | how long the moment waited to be sent, 0 to 10000 |
 | `seconds` | on `tool_done`: seconds since its own start, timed on this machine |
