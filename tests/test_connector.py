@@ -7,7 +7,9 @@ session ids there.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import tempfile
@@ -78,7 +80,7 @@ class HookMappingTests(unittest.TestCase):
                     payload["notification_type"] = "idle_prompt"
                 self.assertTrue(connector.from_hook(payload, "salt"))
 
-    def test_a_payload_full_of_text_gives_only_the_allowed_keys(self):
+    def test_nothing_from_the_payload_reaches_the_report(self):
         sentinel = "PROMPT-PATH-COMMAND-SECRET"
         payload = hook(
             hook_event_name="PostToolUseFailure", tool_name="Bash",
@@ -89,8 +91,11 @@ class HookMappingTests(unittest.TestCase):
                                      starts={"tool": 0.0}, streak=0)
         self.assertEqual(set(report), {"session", "event", "ago_ms", "seconds",
                                        "passed", "streak"})
-        self.assertNotIn(sentinel, json.dumps(report))
-        self.assertNotIn("Bash", json.dumps(report))
+        text = json.dumps(report)
+        self.assertNotIn(sentinel, text)
+        self.assertNotIn("Bash", text)
+        self.assertNotIn("session-one", text)
+        self.assertEqual(report["session"], connector.session_hash("session-one", "salt"))
 
     def test_a_failed_bash_with_exit_2_gives_passed_false_and_streak_1_then_2(self):
         report = connector.from_hook(
@@ -189,11 +194,23 @@ class HookMappingTests(unittest.TestCase):
 
 
 class HashTests(unittest.TestCase):
+    def test_the_session_hash_is_sha384_and_no_sha256_remains(self):
+        digest = hashlib.sha384(("salt-a" + "session-one").encode()).hexdigest()
+        expected = digest[:connector.SESSION_HASH_HEX]
+        self.assertEqual(connector.session_hash("session-one", "salt-a"), expected)
+        self.assertNotIn("sha256", inspect.getsource(connector.session_hash))
+
+    def test_the_truncation_keeps_128_bits_of_the_384(self):
+        self.assertEqual(len(hashlib.sha384(b"x").hexdigest()), 96)
+        first = connector.session_hash("session-one", "salt-a")
+        self.assertEqual(len(first), 32)
+        self.assertEqual(connector.SESSION_HASH_HEX, 32)
+        self.assertEqual(len(first) * 4, 128)
+
     def test_the_hash_is_salted_truncated_and_never_the_session_id(self):
         first = connector.session_hash("session-one", "salt-a")
         self.assertEqual(first, connector.session_hash("session-one", "salt-a"))
         self.assertNotEqual(first, connector.session_hash("session-one", "salt-b"))
-        self.assertEqual(len(first), 32)
         self.assertNotIn("session-one", first)
 
     def test_the_same_session_under_another_salt_does_not_match(self):
@@ -339,6 +356,33 @@ class PairingTests(unittest.TestCase):
                 os.environ.pop("TRIBEIRA_HOME", None)
             modes = [entry[0] for entry in fake.seen]
             self.assertEqual(modes, ["/api/device/start", "/api/local/pair"])
+
+    def test_pairing_saves_a_random_salt_and_hashes_with_it(self):
+        salts = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as home, FakeServer() as fake:
+                os.environ["TRIBEIRA_HOME"] = home
+                try:
+                    self.assertEqual(connector.pair(
+                        fake.url, "test machine", 1.0,
+                        sleep=lambda seconds: None,
+                        clock=iter([0.0, 0.1, 0.2]).__next__), connector.DONE)
+                    saved = json.loads(Path(home, "connector.json").read_text())
+                    salts.append(saved["salt"])
+                finally:
+                    os.environ.pop("TRIBEIRA_HOME", None)
+        self.assertEqual(len(set(salts)), 2)
+        for salt in salts:
+            self.assertEqual(len(salt), 32)
+        self.assertNotEqual(connector.session_hash("session-one", salts[0]),
+                            connector.session_hash("session-one", salts[1]))
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_privacy_names_sha384_and_the_bits_kept(self):
+        text = (SCRIPT.parent / "PRIVACY.md").read_text()
+        self.assertIn("SHA-384", text)
+        self.assertIn("128 bits", text)
 
 
 if __name__ == "__main__":
